@@ -30,12 +30,14 @@ fi
 
 # Set needed config options
 add_config_value "maillog_file" "/dev/stdout"
-add_config_value "myhostname" ${SERVER_HOSTNAME}
+add_config_value "myhostname" "${SERVER_HOSTNAME}"
 add_config_value "mydomain" ${DOMAIN}
 add_config_value "mydestination" "${DESTINATION:-localhost}"
 add_config_value "myorigin" '$mydomain'
 add_config_value "relayhost" "[${SMTP_SERVER}]:${SMTP_PORT}"
-add_config_value "smtp_use_tls" "yes"
+# smtp_use_tls is deprecated; "may" is the equivalent opportunistic-TLS behaviour.
+# Port 465 overrides this to "encrypt" (wrappermode) further down.
+add_config_value "smtp_tls_security_level" "may"
 if [ ! -z "${SMTP_USERNAME}" ]; then
   add_config_value "smtp_sasl_auth_enable" "yes"
   add_config_value "smtp_sasl_password_maps" "lmdb:/etc/postfix/sasl_passwd"
@@ -51,8 +53,8 @@ if [ "${SMTP_PORT}" = "465" ]; then
   add_config_value "smtp_tls_security_level" "encrypt"
 fi
 
-# Bind to both IPv4 and IPv4
-add_config_value "inet_protocols" "all"
+# Protocols to use (default all; set INET_PROTOCOLS=ipv4 to skip IPv6 attempts)
+add_config_value "inet_protocols" "${INET_PROTOCOLS:-all}"
 
 # Clear existing header_checks to avoid duplication on restart
 > /etc/postfix/header_checks
@@ -113,13 +115,27 @@ if [ ! -z "${SMTPUTF8_ENABLE}" ]; then
 fi
 
 if [ ! -z "${OVERWRITE_FROM}" ]; then
+  # Extract the bare address from e.g. "Mail Relay <relay@example.com>".
+  # Falls back to the whole value if there are no angle brackets.
+  OVERWRITE_FROM_ADDR=$(sed -n 's/.*<\([^>]*\)>.*/\1/p' <<<"${OVERWRITE_FROM}")
+  [ -z "${OVERWRITE_FROM_ADDR}" ] && OVERWRITE_FROM_ADDR="${OVERWRITE_FROM}"
+
+  # Header From: keeps the display name
   echo -e "/^From:.*$/ REPLACE From: $OVERWRITE_FROM" > /etc/postfix/smtp_header_checks
-  echo -e "/.*/ $OVERWRITE_FROM" > /etc/postfix/sender_canonical
-  postmap /etc/postfix/smtp_header_checks
-  postmap /etc/postfix/sender_canonical
+  # Envelope sender: bare address only, and "." + "+" so the null sender (<>)
+  # used by bounce messages is NOT rewritten (prevents bounce loops).
+  echo "/.+/ ${OVERWRITE_FROM_ADDR}" > /etc/postfix/sender_canonical
+  # regexp tables are read directly; no postmap needed
   postconf -e 'smtp_header_checks = regexp:/etc/postfix/smtp_header_checks'
   postconf -e 'sender_canonical_maps = regexp:/etc/postfix/sender_canonical'
   echo "Setting configuration option OVERWRITE_FROM with value: ${OVERWRITE_FROM}"
+
+  # Bounces for failed relays are addressed to the rewritten sender, which is
+  # usually not a real mailbox. Discard them instead of relaying them upstream.
+  echo "${OVERWRITE_FROM_ADDR} discard:bounce to rewritten sender" > /etc/postfix/transport
+  postmap lmdb:/etc/postfix/transport
+  postconf -e 'transport_maps = lmdb:/etc/postfix/transport'
+  echo "Discarding bounces addressed to ${OVERWRITE_FROM_ADDR}"
 fi
 
 # Set message_size_limit
